@@ -93,9 +93,31 @@ function sweepDir(dir, days, label) {
   return `${label}: removed ${files} files (${(bytes / 1048576).toFixed(1)}MB older than ${days}d)`;
 }
 
+async function applyDeferredUpdate(h) {
+  const pending = path.join(HOME, ".rig-deploy", "pending.json");
+  if (!fs.existsSync(pending)) return;
+  if (!h.ok) return;                       // never switch while the proxy is down either
+  if ((h.body && h.body.activeStreams) > 0) return;
+  const s = (h.body && h.body.stats) || {};
+  if ((s.requests || 0) > 0 && Date.now() - (s.started + (s.uptimeMs || 0)) > 0) {
+    // stats.uptimeMs is process uptime; nothing else to check here
+  }
+  log("deferred update found and the rig is idle -> restarting supervisor task");
+  try { execFileSync("schtasks", ["/End", "/TN", TASK], { windowsHide: true, timeout: 20000 }); } catch {}
+  await new Promise((r) => setTimeout(r, 1500));
+  try { execFileSync("schtasks", ["/Run", "/TN", TASK], { windowsHide: true, timeout: 20000 }); } catch {}
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const again = await health(2000);
+    if (again.ok) { log("deferred update applied, supervisor healthy again"); break; }
+  }
+  try { fs.unlinkSync(pending); } catch {}
+}
+
 async function sweep() {
   const started = Date.now();
   const h = await health();
+  await applyDeferredUpdate(h);
   if (!h.ok) {
     log("health: proxy dead -> restarting task " + TASK);
     try { execFileSync("schtasks", ["/Run", "/TN", TASK], { windowsHide: true, timeout: 30000 }); } catch (e) { log("restart failed: " + e.message.slice(0, 80)); }

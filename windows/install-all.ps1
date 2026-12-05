@@ -57,7 +57,23 @@ if (Test-Path (Join-Path $Root "rig-selfupdate.ps1")) {
   Say "task rig-selfupdate registered (every 15 min, SYSTEM, hidden)"
 }
 
-# 5. verify
+# 5. zero-downtime switch: never cut a live stream, stage instead
+$dep = Join-Path $env:USERPROFILE ".rig-deploy"
+New-Item -ItemType Directory -Force -Path $dep | Out-Null
+$pending = Join-Path $dep "pending.json"
+$h0 = $null
+try { $h0 = Invoke-RestMethod "http://127.0.0.1:8083/rig/health" -TimeoutSec 3 } catch {}
+$busy = $false
+if ($h0) { $busy = ([int]$h0.activeStreams -gt 0) }
+if ($Update -and $busy) {
+  @{ staged_at = (Get-Date).ToUniversalTime().ToString("o"); activeStreams = [int]$h0.activeStreams } |
+    ConvertTo-Json | Set-Content -Path $pending -Encoding UTF8
+  Say ("staged: $($h0.activeStreams) stream(s) live - files deployed, restart deferred to rig-guard when idle")
+  Say "done (deferred)"
+  exit 0
+}
+
+# 6. verify
 $health = $null
 for ($i = 0; $i -lt 30; $i++) {
   Start-Sleep -Seconds 1
