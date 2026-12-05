@@ -1,0 +1,21 @@
+{
+  "_comment": "Each entry is an independent upstream with its own quota. Add lanes as they appear; the pool treats them as one capacity.",
+  "lanes": [
+    {
+      "name": "rig",
+      "baseURL": "http://127.0.0.1:8083/v1",
+      "apiKey": "rig-free",
+      "model": "deepseek-v4.1-flash-free",
+      "minIntervalMs": 800,
+      "maxInflight": 4
+    },
+    {
+      "name": "sandbase",
+      "baseURL": "https://api.sandbase.ai/v1",
+      "apiKey": "SET_SANDBASE_KEY",
+      "model": "deepseek/deepseek-v4.1-flash:free",
+      "minIntervalMs": 2000,
+      "maxInflight": 2
+    }
+  ]
+}

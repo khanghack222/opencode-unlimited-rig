@@ -33,6 +33,9 @@ const WARP = "http://127.0.0.1:40001";
 const SOURCES = [
   "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
   "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+  "https://openproxylist.xyz/http.txt",
+  "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/all/data.txt",
+  "https://proxylist.geonode.com/api/proxy-list?limit=500&page=1&sort_by=lastChecked&sort_type=desc&protocols=http%2Chttps",
 ];
 const TEST_HOST = "www.cloudflare.com";
 const TEST_PORT = 443;
@@ -145,9 +148,15 @@ async function main() {
   const raw = [];
   for (const src of SOURCES) {
     const body = await httpGet(src);
-    const lines = body.split(/\r?\n/).filter((l) => /^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/.test(l.trim()));
-    log(`source ${src.split("/").pop()}: ${lines.length}`);
-    raw.push(...lines.map((l) => "http://" + l.trim()));
+    let lines = body.split(/\r?\n/).map((l) => l.trim()).filter((l) => /^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/.test(l));
+    if (!lines.length && body.trim().startsWith("{")) {
+      try {
+        const j = JSON.parse(body);
+        lines = (j.data || []).map((e) => e.ip + ":" + e.port).filter(Boolean);
+      } catch {}
+    }
+    log(`source ${src.split("/").pop().slice(0, 40)}: ${lines.length}`);
+    raw.push(...lines.map((l) => "http://" + l));
   }
   const candidates = [...new Set([...raw, ...existing])].slice(0, 2500);
   const started = Date.now();
