@@ -39,8 +39,8 @@
     "failure_cooldown_seconds": 5,
     "attempt_timeout_seconds": 0,
     "first_event_timeout_seconds": 0,
-    "max_anonymous_exits": 8,
-    "free_tier_block_seconds": 30
+    "max_anonymous_exits": 1,
+    "free_tier_block_seconds": 10
   },
   "logging": {
     "level": "info",

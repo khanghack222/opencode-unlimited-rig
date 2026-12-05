@@ -39,10 +39,11 @@ const LOG_FILE = path.join(HERE, "rig-supervisor.log");
 
 const MAX_ATTEMPTS = 3;          // keep recovery short: the client retries faster than we can rotate           // per client request, after each rotation
 const ROTATE_COOLDOWN_MS = 12000; // never rotate twice inside this window
-const HEAD_TIMEOUT_BASE_MS = 90000;   // + 8s per MB of request body
-const HEAD_TIMEOUT_MAX_MS = 600000;
+const HEAD_TIMEOUT_BASE_MS = 30000;   // + 8s per MB of request body
+const HEAD_TIMEOUT_MAX_MS = 300000;
 const STALL_TIMEOUT_MS = 90000;       // SSE silence window: no bytes for this long -> kill the stream
 const REQUEST_MAX_MS = 20 * 60 * 1000; // hard ceiling for one attempt, stream or not
+const TOTAL_DEADLINE_MS = 75000;     // whole client request, all attempts included
 const BIG_BODY_BYTES = 512 * 1024;    // above this a resume is expensive: never rotate for it
 const WARP_ROTATE_MIN_GAP_MS = 60000; // hard floor between registrations when requests are big
 const WATCHDOG_MS = 8000;
@@ -154,6 +155,7 @@ async function rotateWarp() {
       if (after) break;
     }
     lastRotate = Date.now();
+    quotaBlockedUntil = 0;            // fresh registration = fresh quota window
     stats.warpRotations++;
     log(`rotate: egress ${before || "?"} -> ${after || "?"}`);
     return after;
@@ -174,7 +176,8 @@ function killStrayEngines() {
 }
 
 let fallbackMode = false;
-let warpBurnedUntil = 0;   // a rotation that still hit quota means WARP exits are spent for a while
+let warpBurnedUntil = 0;
+let quotaBlockedUntil = 0;   // after a failed recovery, answer 429 instantly for a while   // a rotation that still hit quota means WARP exits are spent for a while
 
 function spawnEngine() {
   const cfg = fallbackMode && fs.existsSync(ENGINE_CFG_FALLBACK) ? ENGINE_CFG_FALLBACK : ENGINE_CFG;
@@ -396,12 +399,25 @@ async function handle(req, res) {
   }
 
   stats.requests++;
+  const deadline = Date.now() + TOTAL_DEADLINE_MS;
+  if (Date.now() < quotaBlockedUntil) {
+    res.writeHead(429, { "content-type": "application/json" });
+    return res.end(JSON.stringify({ error: { message: "rig-supervisor: free tier cooling down, retry in " + Math.ceil((quotaBlockedUntil - Date.now()) / 1000) + "s", type: "quota" } }));
+  }
   let body;
   try { body = await readBody(req); } catch (e) { res.writeHead(413); return res.end(String(e.message)); }
 
   let streamStarted = false;
   let quotaTries = 0;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    if (Date.now() > deadline && attempt > 1) {
+      log("total deadline hit, answering now");
+      if (!streamStarted) {
+        res.writeHead(429, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "rig-supervisor: recovery budget spent, retry", type: "quota" } }));
+      }
+      return;
+    }
     res.rigPath = req.url;
     res.rigMethod = req.method;
     const r = await forward(body, req.headers, res);
@@ -409,7 +425,9 @@ async function handle(req, res) {
     if (r.quota) {
       stats.quotaHits++;
       quotaTries++;
-      if (quotaTries > 2) {
+      if (quotaTries > 1) {
+        quotaBlockedUntil = Date.now() + 45000;
+        log("quota after one recovery -> cooling down 45s, answering 429 immediately");
         // rotation already cost ~10s; hand the 429 back so the client retries on its own schedule
         log("quota after 2 recoveries -> failing fast");
         if (!streamStarted) {
@@ -425,6 +443,7 @@ async function handle(req, res) {
       }
     }
     if (!r.quota && !r.retry && !r.proxyPool) {
+      quotaBlockedUntil = 0;          // quota works again: drop the cooldown immediately
       const status = r.status || 200;
       if (!res.headersSent) res.writeHead(status, r.headers);
       res.end(r.body);
