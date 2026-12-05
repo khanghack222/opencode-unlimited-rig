@@ -12,10 +12,8 @@
     "stack": "ipv4",
     "source_ipv6": ""
   },
-  "proxies": [
-    "http://127.0.0.1:40001"
-  ],
-  "proxyfile": "",
+  "proxies": [],
+  "proxyfile": "C:\\\\Users\\\\XUAN\\\\opencode2api\\\\rig\\\\proxy-pool.txt",
   "upstream": {
     "zen": "https://opencode.ai/zen",
     "go": "https://opencode.ai/zen/go",
@@ -23,8 +21,8 @@
     "prompt_environment": {}
   },
   "retry": {
-    "max_attempts": 3,
-    "timeout_seconds": 120
+    "max_attempts": 4,
+    "timeout_seconds": 600
   },
   "models": {
     "refresh_seconds": 120,
@@ -38,10 +36,10 @@
     "max_conns_per_host": 0,
     "idle_conn_timeout_seconds": 60,
     "connect_timeout_seconds": 5,
-    "failure_cooldown_seconds": 15,
+    "failure_cooldown_seconds": 5,
     "attempt_timeout_seconds": 0,
     "first_event_timeout_seconds": 0,
-    "max_anonymous_exits": 4,
+    "max_anonymous_exits": 8,
     "free_tier_block_seconds": 30
   },
   "logging": {

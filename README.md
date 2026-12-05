@@ -178,6 +178,33 @@ BOXES="XUAN@192.168.1.4" ./deploy/push-update.sh
 
 Đã kiểm chứng trên box: bật một stream dài, chạy `rig-selfupdate` giữa lúc stream — kết quả `staged: rig-guard will apply the restart when idle`, stream vẫn nhận đủ **31.115 bytes** (`stream OK`), `pending.json` có mặt; stream xong, `rig-guard` áp bản cập nhật, `deferred update applied, supervisor healthy again`.
 
+## Proxy pool — không còn "all proxies hết một lúc"
+
+Trước: engine chỉ có một egress (`http://127.0.0.1:40001`). WARP chết là cả rig câm, rồi tự nạp lại -> đúng cái gián đoạn thấy trên TUI.
+
+Giờ có hai lớp:
+
+| Thành phần | Vai trò |
+|---|---|
+| `rig-proxy-pool.cjs` | quét 2 nguồn list công khai (monosans + TheSpeedX), test bằng `CONNECT www.cloudflare.com:443`, giữ **40 proxy sạch** nhanh nhất, ghi `proxy-pool.txt` |
+| `config-fallback.json` | supervisor tự sinh từ `config.json`, `proxies` = 24 proxy sạch đầu danh sách |
+| supervisor | WARP giữ làm **primary**; gặp `all proxies are unavailable` hoặc quota vẫn dai sau 2 lần xoay -> bật **FALLBACK**, engine chạy bằng pool; WARP sống lại 3 tick -> tự quay về primary |
+
+Nhịp: Windows task `rig-proxy-pool` (SYSTEM, 30 phút), Linux `rig-proxy-pool.timer`. Supervisor cũng gọi refresh khi engine báo pool chết (throttle 5 phút).
+
+Số đo thật:
+
+```text
+[pool] warp http://127.0.0.1:40001 ok 59ms
+[pool] source http.txt: 488
+[pool] source http.txt: 2125
+[pool] pool written: 40 proxies (clean=40/2500, 123276ms)
+[pool] best: 43.99.60.244:8089 69ms, 47.243.92.199:3128 71ms, 4.144.146.21:80 99ms
+[pool] fallback config written (24 proxies) -> config-fallback.json
+```
+
+Quy ước: `proxy-pool.txt` chỉ chứa proxy công khai (standby), WARP không nằm trong file — primary là `config.json`, fallback là `config-fallback.json`, engine chỉ đọc một file mỗi lần khởi động nên không có chuyện trộn lẫn.
+
 ## Linux
 
 ```bash

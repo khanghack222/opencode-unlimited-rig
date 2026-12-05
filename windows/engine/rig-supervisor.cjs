@@ -27,6 +27,7 @@ const IS_WIN = process.platform === "win32";
 const HERE = __dirname;
 const ENGINE_EXE = process.env.RIG_ENGINE || path.join(HERE, IS_WIN ? "opencode2api.exe" : "opencode2api");
 const ENGINE_CFG = path.join(HERE, "config.json");
+const ENGINE_CFG_FALLBACK = path.join(HERE, "config-fallback.json");
 const ENGINE_PORT = 8082;
 const BIND_PORT = 8083;
 const BIND_HOST = "127.0.0.1";
@@ -36,7 +37,7 @@ const WARP_CMD = IS_WIN ? [WARP_EXE] : ["sudo", "-n", WARP_EXE];
 const WARP_PROXY_PORT = "40001";
 const LOG_FILE = path.join(HERE, "rig-supervisor.log");
 
-const MAX_ATTEMPTS = 12;           // per client request, after each rotation
+const MAX_ATTEMPTS = 3;          // keep recovery short: the client retries faster than we can rotate           // per client request, after each rotation
 const ROTATE_COOLDOWN_MS = 12000; // never rotate twice inside this window
 const HEAD_TIMEOUT_BASE_MS = 90000;   // + 8s per MB of request body
 const HEAD_TIMEOUT_MAX_MS = 600000;
@@ -50,6 +51,9 @@ const WARP_FAILS_BEFORE_ROTATE = 2;
 const BODY_CAP = 32 * 1024 * 1024;
 
 const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 8, timeout: 0 });
+const POOL_SCRIPT = path.join(HERE, "rig-proxy-pool.cjs");
+const POOL_REFRESH_GAP_MS = 5 * 60 * 1000;
+let lastPoolRefresh = 0;
 const stats = { started: Date.now(), requests: 0, retries: 0, quotaHits: 0, engineRestarts: 0, warpRotations: 0, stalls: 0, lastError: "" };
 // every live SSE is registered here; the counter is the map size, nothing else
 const streams = new Map();
@@ -169,8 +173,12 @@ function killStrayEngines() {
   });
 }
 
+let fallbackMode = false;
+
 function spawnEngine() {
-  child = spawn(ENGINE_EXE, ["-config", ENGINE_CFG], { cwd: HERE, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  const cfg = fallbackMode && fs.existsSync(ENGINE_CFG_FALLBACK) ? ENGINE_CFG_FALLBACK : ENGINE_CFG;
+  if (fallbackMode) log("engine starting in FALLBACK mode:", cfg);
+  child = spawn(ENGINE_EXE, ["-config", cfg], { cwd: HERE, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   childStartedAt = Date.now();
   const pipe = (chunk) => {
     const text = chunk.toString().trimEnd();
@@ -233,6 +241,22 @@ async function restartEngine(reason) {
     return true;
   })().finally(() => { restarting = null; });
   try { return await restarting; } catch (e) { fail("restartEngine", e); return false; }
+}
+
+// ---- proxy pool ---------------------------------------------------------
+function refreshPool(reason) {
+  if (!fs.existsSync(POOL_SCRIPT)) return Promise.resolve("no pool script");
+  const wait = POOL_REFRESH_GAP_MS - (Date.now() - lastPoolRefresh);
+  if (wait > 0) return Promise.resolve("throttled");
+  lastPoolRefresh = Date.now();
+  log("refreshing proxy pool:", reason);
+  return new Promise((resolve) => {
+    execFile(process.execPath, [POOL_SCRIPT], { cwd: HERE, timeout: 300000, windowsHide: true }, (err, out) => {
+      const tail = String(out || "").trim().split("\n").slice(-1)[0] || (err ? err.message : "done");
+      log("pool:", tail);
+      resolve(tail);
+    });
+  });
 }
 
 // ---- quota detection ----------------------------------------------------
@@ -324,7 +348,10 @@ function forward(body, headers, res) {
         upstream.on("data", (c) => chunks.push(c));
         upstream.on("end", () => {
           const buf = Buffer.concat(chunks);
-          done({ quota: looksLikeQuota(status, buf), status, headers: upstream.headers, body: buf });
+          const isQuota = looksLikeQuota(status, buf);
+          const txt = buf.toString("utf8");
+          const poolDead = !isQuota && status >= 500 && /proxy/i.test(txt);
+          done({ quota: isQuota, proxyPool: poolDead, status, headers: upstream.headers, body: buf });
         });
         upstream.on("error", (e) => done({ retry: true, status: 502, reason: "upstream error " + e.message }));
       },
@@ -378,7 +405,7 @@ async function handle(req, res) {
     const r = await forward(body, req.headers, res);
     if (r.streamed) { log(`${req.method} ${url.pathname} 200 streamed attempt=${attempt} ${Date.now() - started}ms`); return; }
     if (r.quota) stats.quotaHits++;
-    if (!r.quota && !r.retry) {
+    if (!r.quota && !r.retry && !r.proxyPool) {
       const status = r.status || 200;
       if (!res.headersSent) res.writeHead(status, r.headers);
       res.end(r.body);
@@ -386,12 +413,24 @@ async function handle(req, res) {
       return;
     }
     if (r.retry) { stats.retries++; fail("forward", r.reason); if (streamStarted) return; }
+    if (r.proxyPool) { stats.retries++; log("engine says every proxy is dead -> refreshing the pool"); }
     if (attempt > 1) await new Promise((r2) => setTimeout(r2, Math.min(3000, 300 * attempt)));
     log(`${req.method} ${url.pathname} ${r.quota ? "quota" : "retry"} status=${r.status} attempt=${attempt} body=${body.length}`);
 
     const big = body.length >= BIG_BODY_BYTES;
     try {
-      if (r.retry) {
+      if (r.quota && attempt >= 2 && !fallbackMode && fs.existsSync(ENGINE_CFG_FALLBACK)) {
+        // rotating the WARP registration stopped helping -> go out through the preloaded clean pool
+        fallbackMode = true;
+        log("quota persists after rotation -> switching engine to FALLBACK (clean proxy pool)");
+        await restartEngine("quota fallback");
+        continue;
+      }
+      if (r.proxyPool) {
+        if (!fallbackMode) { fallbackMode = true; log("switching engine to FALLBACK proxy config"); }
+        await refreshPool("engine reported all proxies unavailable");
+        await restartEngine("proxy pool empty");
+      } else if (r.retry) {
         // a hang is not a quota problem: one cheap retry, then a restart, never a rotate
         if (attempt >= 2) await restartEngine("upstream hang");
       } else if (r.quota) {
@@ -480,9 +519,20 @@ async function boot() {
 
   // warp watchdog
   let warpFails = 0;
+  let warpHealthyTicks = 0;
   setInterval(async () => {
     const ip = await warpEgressIp();
-    if (ip) { warpFails = 0; return; }
+    if (ip) {
+      warpFails = 0;
+      warpHealthyTicks++;
+      if (fallbackMode && warpHealthyTicks >= 3) {
+        fallbackMode = false;
+        log("WARP healthy again -> engine back to primary config");
+        await restartEngine("warp recovered");
+      }
+      return;
+    }
+    warpHealthyTicks = 0;
     warpFails++;
     log(`warp egress unreachable (${warpFails})`);
     if (warpFails === 1) { await warp("connect"); return; }
