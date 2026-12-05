@@ -9,6 +9,7 @@
 // The engine reads it through config.proxyfile, so it never ends up with an empty proxy set.
 const fs = require("node:fs");
 const net = require("node:net");
+const tls = require("node:tls");
 const path = require("node:path");
 const os = require("node:os");
 
@@ -63,30 +64,52 @@ function httpGet(url, timeout = 20000) {
   });
 }
 
-// CONNECT test: a proxy is "clean" only if it can reach the upstream host.
+// A proxy is "clean" only if it tunnels TLS to the upstream host with a VALID
+// certificate and serves a 200. MITM proxies (self-signed certs) are rejected here,
+// which is exactly what broke the first pool.
 function probe(proxyUrl, timeout = TIMEOUT_MS) {
   return new Promise((resolve) => {
     const u = new URL(proxyUrl);
     const started = Date.now();
-    const socket = net.connect({ host: u.hostname, port: Number(u.port) || 80 });
+    let phase = "connect";
+    let socket;
     let done = false;
-    const fin = (ok) => {
+    const fin = (ok, why) => {
       if (done) return;
       done = true;
-      try { socket.destroy(); } catch {}
-      resolve(ok ? { ok: true, ms: Date.now() - started, proxy: proxyUrl } : { ok: false, proxy: proxyUrl });
+      try { socket && socket.destroy(); } catch {}
+      resolve(ok ? { ok: true, ms: Date.now() - started, proxy: proxyUrl } : { ok: false, proxy: proxyUrl, why });
     };
+
+    socket = net.connect({ host: u.hostname, port: Number(u.port) || 80 });
     socket.setTimeout(timeout);
-    socket.on("timeout", () => fin(false));
-    socket.on("error", () => fin(false));
+    socket.on("timeout", () => fin(false, "timeout"));
+    socket.on("error", (e) => fin(false, phase + ":" + (e.code || e.message)));
+
+    let buf = "";
     socket.on("connect", () => {
-      socket.write(`CONNECT ${TEST_HOST}:${TEST_PORT} HTTP/1.1\r\nHost: ${TEST_HOST}:${TEST_PORT}\r\nProxy-Connection: keep-alive\r\n\r\n`);
+      socket.write(`CONNECT ${TEST_HOST}:${TEST_PORT} HTTP/1.1\r\nHost: ${TEST_HOST}:${TEST_PORT}\r\n\r\n`);
     });
-    socket.on("data", (buf) => {
-      const head = buf.toString("latin1").split("\r\n")[0] || "";
-      fin(/^HTTP\/1\.[01] 200/.test(head) || /^HTTP\/1\.[01] 200/.test(head));
+    socket.on("data", (chunk) => {
+      if (phase !== "connect") return;
+      buf += chunk.toString("latin1");
+      const idx = buf.indexOf("\r\n\r\n");
+      if (idx < 0) { if (buf.length > 4096) fin(false, "bad-head"); return; }
+      const head = buf.slice(0, idx);
+      if (!/^HTTP\/1\.[01] 200/.test(head)) return fin(false, "proxy-" + (head.split(" ")[1] || "err"));
+      phase = "tls";
+      socket.removeAllListeners("data");
+      const secure = tls.connect({ socket, servername: TEST_HOST, rejectUnauthorized: true }, () => {
+        secure.write(`GET /cdn-cgi/trace HTTP/1.1\r\nHost: ${TEST_HOST}\r\nConnection: close\r\nUser-Agent: rig-pool/2\r\n\r\n`);
+      });
+      secure.setTimeout(timeout);
+      let resp = "";
+      secure.on("data", (d) => (resp += d.toString("utf8")));
+      secure.on("end", () => fin(/^HTTP\/1\.[01] 200/.test(resp), "status"));
+      secure.on("timeout", () => fin(false, "tls-timeout"));
+      secure.on("error", (e) => fin(false, "tls:" + (e.code || e.message)));
     });
-    socket.on("close", () => fin(false));
+    socket.on("close", () => fin(false, "closed"));
   });
 }
 

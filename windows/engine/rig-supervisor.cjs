@@ -30,7 +30,7 @@ const ENGINE_CFG = path.join(HERE, "config.json");
 const ENGINE_CFG_FALLBACK = path.join(HERE, "config-fallback.json");
 const ENGINE_PORT = 8082;
 const BIND_PORT = 8083;
-const BIND_HOST = "127.0.0.1";
+const BIND_HOST = process.env.RIG_BIND_HOST || "127.0.0.1";
 const WARP_EXE = process.env.RIG_WARP_BIN || (IS_WIN ? "C:\\Program Files\\Cloudflare\\Cloudflare WARP\\warp-cli.exe" : "warp-cli");
 // Linux warp-cli needs root; Windows talks to the service directly.
 const WARP_CMD = IS_WIN ? [WARP_EXE] : ["sudo", "-n", WARP_EXE];
@@ -174,6 +174,7 @@ function killStrayEngines() {
 }
 
 let fallbackMode = false;
+let warpBurnedUntil = 0;   // a rotation that still hit quota means WARP exits are spent for a while
 
 function spawnEngine() {
   const cfg = fallbackMode && fs.existsSync(ENGINE_CFG_FALLBACK) ? ENGINE_CFG_FALLBACK : ENGINE_CFG;
@@ -399,12 +400,30 @@ async function handle(req, res) {
   try { body = await readBody(req); } catch (e) { res.writeHead(413); return res.end(String(e.message)); }
 
   let streamStarted = false;
+  let quotaTries = 0;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     res.rigPath = req.url;
     res.rigMethod = req.method;
     const r = await forward(body, req.headers, res);
     if (r.streamed) { log(`${req.method} ${url.pathname} 200 streamed attempt=${attempt} ${Date.now() - started}ms`); return; }
-    if (r.quota) stats.quotaHits++;
+    if (r.quota) {
+      stats.quotaHits++;
+      quotaTries++;
+      if (quotaTries > 2) {
+        // rotation already cost ~10s; hand the 429 back so the client retries on its own schedule
+        log("quota after 2 recoveries -> failing fast");
+        if (!streamStarted) {
+          res.writeHead(429, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "rig-supervisor: free tier exhausted, retry shortly", type: "quota" } }));
+        }
+        return;
+      }
+      // two quota answers in one request after a rotation: stop trusting WARP for 10 minutes
+      if (attempt >= 2 && Date.now() - lastRotate < 120000) {
+        warpBurnedUntil = Date.now() + 10 * 60 * 1000;
+        log("marking WARP exits burned for 10 minutes");
+      }
+    }
     if (!r.quota && !r.retry && !r.proxyPool) {
       const status = r.status || 200;
       if (!res.headersSent) res.writeHead(status, r.headers);
@@ -419,6 +438,12 @@ async function handle(req, res) {
 
     const big = body.length >= BIG_BODY_BYTES;
     try {
+      if (r.quota && !fallbackMode && Date.now() < warpBurnedUntil && fs.existsSync(ENGINE_CFG_FALLBACK)) {
+        log("WARP exits are burned -> straight to FALLBACK pool");
+        fallbackMode = true;
+        await restartEngine("quota (warp burned)");
+        continue;
+      }
       if (r.quota && attempt >= 2 && !fallbackMode && fs.existsSync(ENGINE_CFG_FALLBACK)) {
         // rotating the WARP registration stopped helping -> go out through the preloaded clean pool
         fallbackMode = true;
@@ -436,7 +461,7 @@ async function handle(req, res) {
       } else if (r.quota) {
         // long conversations are pricey to resume: prefer the engine's own exit rotation
         const gapOk = Date.now() - lastRotate > WARP_ROTATE_MIN_GAP_MS;
-        if (!big && gapOk) await rotateWarp();
+        if (!big && gapOk) { await rotateWarp(); warpBurnedUntil = 0; }
         else log(`quota on ${big ? "big body" : "recent rotation"} — restarting engine only`);
         await restartEngine(big ? "quota (identity only)" : "quota hit");
       }
