@@ -177,6 +177,7 @@ function killStrayEngines() {
 
 let fallbackMode = false;
 let warpBurnedUntil = 0;
+const GATE_FAST_FAIL = process.env.RIG_FAST_FAIL === "1";   // default: always try upstream
 let quotaBlockedUntil = 0;   // after a failed recovery, answer 429 instantly for a while   // a rotation that still hit quota means WARP exits are spent for a while
 
 function spawnEngine() {
@@ -400,7 +401,7 @@ async function handle(req, res) {
 
   stats.requests++;
   const deadline = Date.now() + TOTAL_DEADLINE_MS;
-  if (Date.now() < quotaBlockedUntil) {
+  if (GATE_FAST_FAIL && Date.now() < quotaBlockedUntil) {
     res.writeHead(429, { "content-type": "application/json" });
     return res.end(JSON.stringify({ error: { message: "rig-supervisor: free tier cooling down, retry in " + Math.ceil((quotaBlockedUntil - Date.now()) / 1000) + "s", type: "quota" } }));
   }
