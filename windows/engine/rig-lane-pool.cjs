@@ -20,7 +20,7 @@ const DEFAULT_LISTEN = "127.0.0.1:8084";
 const DEFAULT_LANES = path.join(__dirname, "lanes.json");
 const TOTAL_DEADLINE_MS = 150_000;   // whole client request across attempts
 const ATTEMPT_TIMEOUT_MS = 120_000;  // one upstream attempt
-const COOLDOWN_429_MS = 20_000;      // default if no retry-after
+const COOLDOWN_429_MS = 8_000;      // default if no retry-after
 const COOLDOWN_5XX_MS = 5_000;
 const COOLDOWN_4XX_MS = 60_000;
 // ----------------------------------------------------------
@@ -85,10 +85,8 @@ function score(s, now) {
   return s.inflight * minInterval + (freeAt - now) + s.lastLatency * 0.25;
 }
 
-function pick(now, exclude) {
-  return eligible(now)
-    .filter((s) => !exclude.has(s.def.name))
-    .sort((a, b) => score(a, now) - score(b, now))[0] || null;
+function pick(now) {
+  return eligible(now).sort((a, b) => score(a, now) - score(b, now))[0] || null;
 }
 
 function cool(s, ms, why) {
@@ -177,16 +175,14 @@ const server = http.createServer(async (req, res) => {
   }
   const wantsStream = body.stream === true;
   const deadline = Date.now() + TOTAL_DEADLINE_MS;
-  const tried = new Set();
   let lastErr = "no lane";
-
   while (Date.now() < deadline) {
     const now = Date.now();
-    const lane = pick(now, tried);
+    const lane = pick(now);
     if (!lane) {
-      // everything is cooling or busy: wait for the earliest cooldown of an untried lane
+      // everything is cooling: sleep until the nearest lane frees, then retry.
+      // the deadline is the only hard stop, so callers wait instead of failing.
       const waiting = [...state.values()]
-        .filter((s) => !tried.has(s.def.name))
         .map((s) => s.cooldownUntil - now)
         .filter((ms) => ms > 0);
       if (!waiting.length) break;
@@ -194,7 +190,6 @@ const server = http.createServer(async (req, res) => {
       await new Promise((r) => setTimeout(r, Math.max(50, wait)));
       continue;
     }
-    tried.add(lane.def.name);
     const ctrl = new AbortController();
     const kill = setTimeout(() => ctrl.abort(), Math.min(ATTEMPT_TIMEOUT_MS, deadline - Date.now()));
     try {
