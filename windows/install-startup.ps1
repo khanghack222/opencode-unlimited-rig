@@ -1,4 +1,4 @@
-param([switch]$ShowConsole)
+param([switch]$ShowConsole, [switch]$SkipRestart)
 # install-startup.ps1 - start the rig with Windows, silently.
 #
 #   * scheduled task `rig-unlimited` : principal SYSTEM, triggers AtStartup + AtLogOn,
@@ -95,6 +95,7 @@ if ($ShowConsole) {
 }
 
 # ---- restart clean, verify ----------------------------------------------
+if ($SkipRestart) { Say "task re-registered, restart deferred"; Say "done (deferred)"; exit 0 }
 Say "restarting task"
 & schtasks.exe /End /TN $TaskName 2>&1 | Out-Null
 Start-Sleep -Seconds 2

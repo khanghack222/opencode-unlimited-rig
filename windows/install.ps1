@@ -1,3 +1,4 @@
+param([switch]$SkipRestart)
 # install.ps1 - deploy the unlimited opencode stack on this Windows box.
 # Writes: %USERPROFILE%\opencode2api\rig\{opencode2api.exe,config.json,rig-supervisor.cjs}
 # Starts it, points opencode at it, registers a logon task.
@@ -30,12 +31,16 @@ Say "== WARP into proxy mode on 127.0.0.1:40001"
 Start-Sleep -Seconds 3
 Say ("warp: " + ((& $WarpExe --accept-tos status 2>&1) -join " "))
 
-Say "== stop any previous instance"
-Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-  Where-Object { $_.CommandLine -like "*rig-supervisor.cjs*" } |
-  ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Get-Process opencode2api -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 1
+if (-not $SkipRestart) {
+  Say "== stop any previous instance"
+  Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
+    Where-Object { $_.CommandLine -like "*rig-supervisor.cjs*" } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  Get-Process opencode2api -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 1
+} else {
+  Say "== restart skipped (zero-downtime mode)"
+}
 
 Say "== patch opencode.json provider -> 127.0.0.1:8083 / rig-free"
 $cfgPath = Join-Path $CfgDir "opencode.json"
@@ -74,6 +79,8 @@ $trigger  = New-ScheduledTaskTrigger -AtLogOn
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 0)
 Register-ScheduledTask -TaskName "rig-unlimited" -Action $action -Trigger $trigger -Settings $settings -RunLevel Highest -Force | Out-Null
 Say "task registered"
+
+if ($SkipRestart) { Say "== staged only, supervisor untouched"; exit 0 }
 
 Say "== start supervisor now"
 Start-Process -FilePath $NodeExe -ArgumentList "`"$Rig\rig-supervisor.cjs`"" -WorkingDirectory $Rig -WindowStyle Hidden

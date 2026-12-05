@@ -17,8 +17,19 @@ function Say($m) { Write-Host ("[install-all] " + $m) }
 if (-not (Test-Path (Join-Path $Root "install.ps1"))) { throw "install.ps1 not found under $Root" }
 Say "source: $Root"
 
+# decide up front: a live stream must not be cut by an update
+$dep = Join-Path $env:USERPROFILE ".rig-deploy"
+New-Item -ItemType Directory -Force -Path $dep | Out-Null
+$pending = Join-Path $dep "pending.json"
+$h0 = $null
+try { $h0 = Invoke-RestMethod "http://127.0.0.1:8083/rig/health" -TimeoutSec 3 } catch {}
+$busy = $false
+if ($h0) { $busy = ([int]$h0.activeStreams -gt 0) }
+$stage = ($Update -and $busy)
+if ($stage) { Say ("busy: " + $h0.activeStreams + " stream(s) live -> staging files, no restart") }
+
 # 1. engine + config + supervisor (fetches the binary if missing)
-& (Join-Path $Root "install.ps1")
+if ($stage) { & (Join-Path $Root "install.ps1") -SkipRestart } else { & (Join-Path $Root "install.ps1") }
 Say "core install done"
 
 # 2. guard + db compactor live next to the engine, tasks registered silent
@@ -41,7 +52,7 @@ if (Test-Path $compact) { Register-RigTask "rig-db-compact" $compact 30 }
 
 # 3. supervisor task: SYSTEM, hidden, at boot + at logon (no console window)
 if (Test-Path (Join-Path $Root "install-startup.ps1")) {
-  & (Join-Path $Root "install-startup.ps1")
+  if ($stage) { & (Join-Path $Root "install-startup.ps1") -SkipRestart } else { & (Join-Path $Root "install-startup.ps1") }
   Say "startup + supervisor task done"
 }
 
@@ -57,18 +68,11 @@ if (Test-Path (Join-Path $Root "rig-selfupdate.ps1")) {
   Say "task rig-selfupdate registered (every 15 min, SYSTEM, hidden)"
 }
 
-# 5. zero-downtime switch: never cut a live stream, stage instead
-$dep = Join-Path $env:USERPROFILE ".rig-deploy"
-New-Item -ItemType Directory -Force -Path $dep | Out-Null
-$pending = Join-Path $dep "pending.json"
-$h0 = $null
-try { $h0 = Invoke-RestMethod "http://127.0.0.1:8083/rig/health" -TimeoutSec 3 } catch {}
-$busy = $false
-if ($h0) { $busy = ([int]$h0.activeStreams -gt 0) }
-if ($Update -and $busy) {
+# 5. staged path: mark it so rig-guard restarts the supervisor once everyone is idle
+if ($stage) {
   @{ staged_at = (Get-Date).ToUniversalTime().ToString("o"); activeStreams = [int]$h0.activeStreams } |
     ConvertTo-Json | Set-Content -Path $pending -Encoding UTF8
-  Say ("staged: $($h0.activeStreams) stream(s) live - files deployed, restart deferred to rig-guard when idle")
+  Say "staged: rig-guard will apply the restart when idle"
   Say "done (deferred)"
   exit 0
 }
