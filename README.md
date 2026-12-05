@@ -104,6 +104,23 @@ Supervisor tự chữa ở bốn tầng, không cần bấm gì:
 
 Đã fault-inject thật trên box: `taskkill /F /IM opencode2api.exe` giữa lúc đang stream → stream đứt đúng một lần, supervisor respawn engine trong ~3s, request kế tiếp trả `200 OK`; 12/12 request hỗn hợp stream/không-stream sau đó đều 200.
 
+## DB session bị phình / "Failed to execute statement" / treo "preparing edit"
+
+Triệu chứng trên box Windows: `effect/sql/SqlError ... SQLiteError: database is locked`, treo rất lâu rồi mới báo lỗi, gõ phím giật. Nguyên nhân thật: `opencode.db-wal` phình tới ~545 MB do checkpoint không chạy được trong lúc TUI đang mở, cộng thêm `VACUUM` chạy khi server còn giữ DB → lock timeout.
+
+Cách chữa (đã chạy trên box, WAL từ 545 MB → 16 KB):
+
+```powershell
+# TUI đóng hẳn, rồi:
+taskkill /F /IM opencode.exe
+del /f /q %USERPROFILE%\.local\share\opencode\opencode.db-wal, %USERPROFILE%\.local\share\opencode\opencode.db-shm
+opencode service start
+```
+
+Script có sẵn, an toàn hơn: `windows/rig-db-maintenance.ps1` (integrity_check → wal_checkpoint(TRUNCATE) → VACUUM → optimize, in size trước/sau). Chạy khi TUI đã đóng, `-Force` nếu muốn nó tự kill TUI.
+
+Quy tắc: không bao giờ VACUUM/checkpoint khi TUI hoặc server đang chạy; `PRAGMA busy_timeout` phải đặt trước mọi thao tác ghi; WAL chỉ truncate được khi không còn reader.
+
 ## Linux
 
 ```bash
