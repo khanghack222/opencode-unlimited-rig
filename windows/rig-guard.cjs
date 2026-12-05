@@ -114,10 +114,28 @@ async function applyDeferredUpdate(h) {
   try { fs.unlinkSync(pending); } catch {}
 }
 
+const IDLE_ROTATE_GAP_MS = 8 * 60 * 1000;
+
+async function prewarmExit(h) {
+  if (!h.ok) return;
+  const idle = ((h.body && h.body.activeStreams) || 0) === 0;
+  if (!idle) return;
+  const marker = path.join(SHARE, ".last-prewarm-rotate");
+  let last = 0;
+  try { last = Number(fs.readFileSync(marker, "utf8")); } catch {}
+  if (Date.now() - last < IDLE_ROTATE_GAP_MS) return;
+  log("idle -> pre-rotating the WARP exit so the next request starts on a fresh IP");
+  try {
+    execFileSync(process.execPath, [path.join(HOME, "opencode2api", "rig", "rig-supervisor.cjs"), "--rotate"], { windowsHide: true, timeout: 120000 });
+    fs.writeFileSync(marker, String(Date.now()));
+  } catch (e) { log("prewarm rotate failed: " + String(e.message).slice(0, 80)); }
+}
+
 async function sweep() {
   const started = Date.now();
   const h = await health();
   await applyDeferredUpdate(h);
+  await prewarmExit(h);
   if (!h.ok) {
     log("health: proxy dead -> restarting task " + TASK);
     try { execFileSync("schtasks", ["/Run", "/TN", TASK], { windowsHide: true, timeout: 30000 }); } catch (e) { log("restart failed: " + e.message.slice(0, 80)); }

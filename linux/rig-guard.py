@@ -90,9 +90,32 @@ def sweep(directory, days, label):
     return f"{label}: removed {files} files ({total / 1048576:.1f}MB older than {days}d)"
 
 
+IDLE_ROTATE_GAP = 8 * 60
+SUP = os.path.join(HOME, "opencode2api", "rig", "rig-supervisor.cjs")
+
+
+def prewarm(ok, body):
+    if not ok or (body.get("activeStreams") or 0) > 0:
+        return
+    marker = os.path.join(SHARE, ".last-prewarm-rotate")
+    try:
+        last = float(open(marker).read().strip() or 0)
+    except (OSError, ValueError):
+        last = 0.0
+    if time.time() - last < IDLE_ROTATE_GAP or not os.path.exists(SUP):
+        return
+    log("idle -> pre-rotating the WARP exit so the next request starts on a fresh IP")
+    try:
+        subprocess.run(["/usr/bin/node", SUP, "--rotate"], timeout=120)
+        open(marker, "w").write(str(time.time()))
+    except Exception as e:
+        log(f"prewarm rotate failed: {e}")
+
+
 def main():
     started = time.time()
     ok, body = health()
+    prewarm(ok, body)
     if not ok:
         log("health: proxy dead -> restarting " + UNIT)
         subprocess.run(["systemctl", "--user", "restart", UNIT], timeout=60)
