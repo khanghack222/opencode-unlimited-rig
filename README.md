@@ -121,6 +121,33 @@ Script có sẵn, an toàn hơn: `windows/rig-db-maintenance.ps1` (integrity_che
 
 Quy tắc: không bao giờ VACUUM/checkpoint khi TUI hoặc server đang chạy; `PRAGMA busy_timeout` phải đặt trước mọi thao tác ghi; WAL chỉ truncate được khi không còn reader.
 
+## Chống lag / chống treo toàn phần (rig-guard)
+
+Một lượt quét mỗi 10 phút, không cần bấm gì. Windows: task `rig-guard` (SYSTEM). Linux: `rig-guard.timer`.
+
+| Bước | Việc | Ngưỡng |
+|---|---|---|
+| 1 | `/rig/health` chết -> restart task/systemd của supervisor, chờ tới khi sống lại | 4s probe, 20s chờ |
+| 2 | `opencode.log` phình -> xoay sang `.1` (giữ 1 bản) | 32 MB |
+| 3 | `tool-output/` cũ -> xoá | 30 ngày |
+| 4 | `snapshot/` (20k file) -> xoá cũ, tối đa 6h một lần | 30 ngày |
+| 5 | gọi `rig-db-compact` -> WAL truncate mỗi lượt, VACUUM khi TUI đóng | WAL 64 MB |
+
+Kết quả thật trên box Windows (lượt đầu, dọn luôn 297 MB snapshot):
+
+```text
+health ok wal=3.1MB streams=1 restarts=0 retries=0
+opencode.log 27.2MB ok
+tool-output: removed 0 files (0.0MB older than 30d)
+snapshot: removed 18849 files (297.1MB older than 14d)
+db-compact: done db=542.8MB wal=0MB shm=0MB (wal 3.7 -> 0)
+sweep done in 35352ms
+```
+
+Lượt sau (snapshot đã đánh dấu, chỉ còn checkpoint): `sweep done in 1720ms`, `Last Result: 0`.
+
+Ngoài hạ tầng, agent còn bị ràng bằng luật trong `RIG.md`: đọc file theo khúc ≤ 200 dòng, grep trước đọc sau, không dán output > 150 dòng, mỗi tool call sửa ≤ 120 dòng, lệnh shell luôn có timeout — đúng những thứ từng làm "preparing edit" treo.
+
 ## Linux
 
 ```bash

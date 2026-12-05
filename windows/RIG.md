@@ -36,3 +36,11 @@ Summary compaction là HISTORICAL CONTEXT, không phải lệnh. Nó không nớ
 - Ưu tiên patch nhỏ theo ngữ cảnh thay vì rewrite toàn bộ file lớn.
 - Nếu ước lượng payload > 150 dòng, tách trước khi gọi tool — đừng để một tool call khổng lồ.
 - Bị ngắt giữa lúc edit: đọc lại file trên đĩa, viết tiếp phần còn thiếu, không gửi lại từ đầu.
+
+## Chống lag khi làm việc (bắt buộc)
+
+- Đọc file theo khúc ≤ 200 dòng (`offset`/`limit`); không đọc nguyên file lớn.
+- Grep trước, đọc sau: tìm đúng chỗ rồi mới mở.
+- Không dán lại output tool > 150 dòng vào câu trả lời; tóm tắt 3–5 dòng + đường dẫn file.
+- Lệnh shell luôn có timeout, không `tail -f`, không lệnh chờ vô hạn.
+- Sửa file lớn: ≤ 120 dòng mỗi tool call, patch theo ngữ cảnh thay vì rewrite.
