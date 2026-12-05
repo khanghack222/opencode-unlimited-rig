@@ -23,25 +23,33 @@ const path = require("node:path");
 const tls = require("node:tls");
 
 // ---- world values (change here only) -------------------------------------
+const IS_WIN = process.platform === "win32";
 const HERE = __dirname;
-const ENGINE_EXE = path.join(HERE, "opencode2api.exe");
+const ENGINE_EXE = process.env.RIG_ENGINE || path.join(HERE, IS_WIN ? "opencode2api.exe" : "opencode2api");
 const ENGINE_CFG = path.join(HERE, "config.json");
 const ENGINE_PORT = 8082;
 const BIND_PORT = 8083;
 const BIND_HOST = "127.0.0.1";
-const WARP_EXE = "C:\\Program Files\\Cloudflare\\Cloudflare WARP\\warp-cli.exe";
+const WARP_EXE = process.env.RIG_WARP_BIN || (IS_WIN ? "C:\\Program Files\\Cloudflare\\Cloudflare WARP\\warp-cli.exe" : "warp-cli");
+// Linux warp-cli needs root; Windows talks to the service directly.
+const WARP_CMD = IS_WIN ? [WARP_EXE] : ["sudo", "-n", WARP_EXE];
 const WARP_PROXY_PORT = "40001";
 const LOG_FILE = path.join(HERE, "rig-supervisor.log");
 
-const MAX_ATTEMPTS = 4;           // per client request, after each rotation
+const MAX_ATTEMPTS = 12;           // per client request, after each rotation
 const ROTATE_COOLDOWN_MS = 12000; // never rotate twice inside this window
-const HEAD_TIMEOUT_MS = 90000;    // upstream must send headers within this
-const STALL_TIMEOUT_MS = 120000;  // SSE silence window
+const HEAD_TIMEOUT_BASE_MS = 90000;   // + 8s per MB of request body
+const HEAD_TIMEOUT_MAX_MS = 600000;
+const STALL_TIMEOUT_MS = 90000;       // SSE silence window: no bytes for this long -> kill the stream
+const REQUEST_MAX_MS = 20 * 60 * 1000; // hard ceiling for one attempt, stream or not
+const BIG_BODY_BYTES = 512 * 1024;    // above this a resume is expensive: never rotate for it
+const WARP_ROTATE_MIN_GAP_MS = 60000; // hard floor between registrations when requests are big
 const WATCHDOG_MS = 8000;
 const WARP_CHECK_MS = 30000;
 const WARP_FAILS_BEFORE_ROTATE = 2;
 const BODY_CAP = 32 * 1024 * 1024;
 
+const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 8, timeout: 0 });
 const stats = { started: Date.now(), requests: 0, retries: 0, quotaHits: 0, engineRestarts: 0, warpRotations: 0, stalls: 0, lastError: "" };
 // every live SSE is registered here; the counter is the map size, nothing else
 const streams = new Map();
@@ -84,7 +92,7 @@ function run(cmd, args, timeout = 45000) {
     });
   });
 }
-const warp = (...args) => run(WARP_EXE, ["--accept-tos", ...args]);
+const warp = (...args) => run(WARP_CMD[0], [...WARP_CMD.slice(1), "--accept-tos", ...args]);
 
 // ---- WARP ---------------------------------------------------------------
 function warpEgressIp() {
@@ -156,7 +164,8 @@ let restarting = null;
 
 function killStrayEngines() {
   return new Promise((resolve) => {
-    execFile("taskkill", ["/F", "/IM", "opencode2api.exe"], { windowsHide: true }, () => resolve());
+    if (IS_WIN) return execFile("taskkill", ["/F", "/IM", "opencode2api.exe"], { windowsHide: true }, () => resolve());
+    execFile("pkill", ["-x", "opencode2api"], () => resolve());
   });
 }
 
@@ -203,7 +212,16 @@ async function restartEngine(reason) {
     if (child) { try { child.kill("SIGKILL"); } catch {} child = null; }
     // every socket the old engine held is gone; do not let them hold the counter
     if (streams.size) log(`engine restart: dropping ${streams.size} stream slots`);
-    for (const [id, st] of streams) { try { st.up.destroy(); } catch {} try { st.res.destroy(); } catch {} streams.delete(id); }
+    for (const [id, st] of streams) {
+      try { st.up.destroy(); } catch {}
+      try {
+        if (!st.res.writableEnded) {
+          st.res.write('data: {"error":{"message":"rig-supervisor: engine restarting, please retry","type":"upstream_error"}}\n\n');
+          st.res.end();
+        }
+      } catch {}
+      streams.delete(id);
+    }
     streams.clear();
     activeStreamsReset();
     await killStrayEngines();
@@ -251,8 +269,9 @@ function forward(body, headers, res) {
     let settled = false;
     const done = (v) => { if (!settled) { settled = true; resolve(v); } };
 
+    const headMs = Math.min(HEAD_TIMEOUT_MAX_MS, HEAD_TIMEOUT_BASE_MS + Math.floor(body.length / (1024 * 1024)) * 8000);
     const up = http.request(
-      { host: "127.0.0.1", port: ENGINE_PORT, path: res.rigPath, method: res.rigMethod, headers: h },
+      { host: "127.0.0.1", port: ENGINE_PORT, path: res.rigPath, method: res.rigMethod, headers: h, agent: keepAliveAgent },
       (upstream) => {
         clearTimeout(headTimer);
         const status = upstream.statusCode || 502;
@@ -270,14 +289,20 @@ function forward(body, headers, res) {
           streams.set(sid, { at: Date.now(), up: upstream, res });
           if (!res.headersSent) res.writeHead(status, upstream.headers);
           let stall;
+          const killer = () => {
+            stats.stalls++;
+            log(`stream stalled ${STALL_TIMEOUT_MS}ms -> SSE error event (no socket reset)`);
+            try { upstream.destroy(); } catch {}
+            try {
+              if (!res.writableEnded) {
+                res.write('data: {"error":{"message":"rig-supervisor: upstream stalled, please retry","type":"upstream_error"}}\n\n');
+                res.end();
+              }
+            } catch {}
+          };
           const armStall = () => {
             clearTimeout(stall);
-            stall = setTimeout(() => {
-              stats.stalls++;
-              log("stream stalled, destroying");
-              try { upstream.destroy(); } catch {}
-              try { res.destroy(); } catch {}
-            }, STALL_TIMEOUT_MS);
+            stall = setTimeout(killer, STALL_TIMEOUT_MS);
           };
           armStall();
           upstream.on("data", armStall);
@@ -305,14 +330,23 @@ function forward(body, headers, res) {
       },
     );
 
+    // hard ceiling for one upstream attempt
+    const maxTimer = setTimeout(() => {
+      log(`attempt exceeded ${REQUEST_MAX_MS}ms, aborting`);
+      try { up.destroy(new Error("request max lifetime")); } catch {}
+      done({ retry: true, status: 504, reason: "request max lifetime" });
+    }, REQUEST_MAX_MS);
+    maxTimer.unref?.();
+
     // no headers within HEAD_TIMEOUT_MS -> the engine (or the upstream leg) is hung
     const headTimer = setTimeout(() => {
-      log("upstream head timeout, aborting");
+      log(`upstream head timeout (${headMs}ms, body=${body.length}B), aborting`);
       try { up.destroy(new Error("head timeout")); } catch {}
       done({ retry: true, status: 504, reason: "head timeout" });
-    }, HEAD_TIMEOUT_MS);
+    }, headMs);
 
-    up.on("error", (e) => { clearTimeout(headTimer); done({ retry: true, status: 502, reason: "connect error " + e.message }); });
+    up.on("error", (e) => { clearTimeout(headTimer); clearTimeout(maxTimer); done({ retry: true, status: 502, reason: "connect error " + e.message }); });
+    up.on("close", () => { clearTimeout(maxTimer); });
     up.end(body.length ? body : undefined);
   });
 }
@@ -352,10 +386,21 @@ async function handle(req, res) {
       return;
     }
     if (r.retry) { stats.retries++; fail("forward", r.reason); if (streamStarted) return; }
-    log(`${req.method} ${url.pathname} ${r.quota ? "quota" : "retry"} status=${r.status} attempt=${attempt}`);
+    if (attempt > 1) await new Promise((r2) => setTimeout(r2, Math.min(3000, 300 * attempt)));
+    log(`${req.method} ${url.pathname} ${r.quota ? "quota" : "retry"} status=${r.status} attempt=${attempt} body=${body.length}`);
+
+    const big = body.length >= BIG_BODY_BYTES;
     try {
-      if (r.quota) { await rotateWarp(); }
-      await restartEngine(r.quota ? "quota hit" : "upstream hang");
+      if (r.retry) {
+        // a hang is not a quota problem: one cheap retry, then a restart, never a rotate
+        if (attempt >= 2) await restartEngine("upstream hang");
+      } else if (r.quota) {
+        // long conversations are pricey to resume: prefer the engine's own exit rotation
+        const gapOk = Date.now() - lastRotate > WARP_ROTATE_MIN_GAP_MS;
+        if (!big && gapOk) await rotateWarp();
+        else log(`quota on ${big ? "big body" : "recent rotation"} — restarting engine only`);
+        await restartEngine(big ? "quota (identity only)" : "quota hit");
+      }
     } catch (e) { fail("recovery", e); }
   }
   if (!streamStarted) {
@@ -416,7 +461,16 @@ async function boot() {
       // a dead engine cannot serve the sockets we think are streaming: drop them
       if (deadFor >= WATCHDOG_MS * 2 && streams.size > 0) {
         log(`watchdog: clearing ${streams.size} stale stream slots`);
-        for (const [id, st] of streams) { try { st.up.destroy(); } catch {} try { st.res.destroy(); } catch {} streams.delete(id); }
+        for (const [id, st] of streams) {
+          try { st.up.destroy(); } catch {}
+          try {
+            if (!st.res.writableEnded) {
+              st.res.write('data: {"error":{"message":"rig-supervisor: engine lost, please retry","type":"upstream_error"}}\n\n');
+              st.res.end();
+            }
+          } catch {}
+          streams.delete(id);
+        }
       }
       await restartEngine("watchdog: /v1/models dead");
       return;
