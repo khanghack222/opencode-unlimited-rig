@@ -58,6 +58,28 @@ schtasks /end /TN rig-unlimited
 schtasks /run /TN rig-unlimited
 ```
 
+## Windows — khởi động cùng Windows + cửa sổ
+
+```powershell
+cd windows
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-startup.ps1
+```
+
+`install-startup.ps1` làm hai việc:
+
+1. Đăng ký lại task `rig-unlimited` với principal **SYSTEM**, hai trigger **At startup** và **At logon**, restart 999 lần — chạy trước cả khi đăng nhập, không phụ thuộc cửa sổ nào.
+2. Tạo shortcut `Rig Unlimited.lnk` trong Startup folder → mở `rig-console.cmd`: cửa sổ console hiện ngay khi đăng nhập, hiện health + `rig-supervisor.log` tail live. Nếu chưa có supervisor trên 8083 thì chính cửa sổ đó host nó.
+
+Kiểm tra:
+
+```powershell
+schtasks /Query /TN rig-unlimited /V /FO LIST
+curl http://127.0.0.1:8083/rig/health
+Get-CimInstance Win32_Process -Filter "Name='opencode2api.exe'" | ForEach-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User }
+```
+
+Lưu ý đã kiểm chứng trên box thật: `warp-cli` **chạy được dưới SYSTEM** (`status`, `registration show`, `registration delete` + `new` đều OK), nên task SYSTEM vẫn xoay được IP; egress thật đã đổi `2a09:bac5:d452:e6::17:38e` → `2a09:bac5:d455:263c::3cf:63`. Supervisor có guard: nếu 8083 đã có instance sống thì instance thứ hai tự thoát (`another supervisor already serving ... — exiting`), nên cửa sổ ở Startup và task SYSTEM không tranh nhau.
+
 ## Linux
 
 ```bash
