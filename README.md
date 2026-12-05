@@ -58,27 +58,29 @@ schtasks /end /TN rig-unlimited
 schtasks /run /TN rig-unlimited
 ```
 
-## Windows — khởi động cùng Windows + cửa sổ
+## Windows — khởi động cùng Windows, không cửa sổ
 
 ```powershell
 cd windows
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install-startup.ps1
 ```
 
-`install-startup.ps1` làm hai việc:
+`install-startup.ps1` mặc định **im lặng hoàn toàn**:
 
-1. Đăng ký lại task `rig-unlimited` với principal **SYSTEM**, hai trigger **At startup** và **At logon**, restart 999 lần — chạy trước cả khi đăng nhập, không phụ thuộc cửa sổ nào.
-2. Tạo shortcut `Rig Unlimited.lnk` trong Startup folder → mở `rig-console.cmd`: cửa sổ console hiện ngay khi đăng nhập, hiện health + `rig-supervisor.log` tail live. Nếu chưa có supervisor trên 8083 thì chính cửa sổ đó host nó.
+1. Task `rig-unlimited` — principal **SYSTEM**, trigger **At startup** + **At logon**, flag `Hidden`, restart 999 lần. Chạy trước khi đăng nhập, không có console nào hiện ra.
+2. `rig-start-hidden.vbs` — double-click là chạy supervisor qua `wscript` với window style 0 (không nháy console), dùng khi muốn bật tay.
+3. Startup folder: **không tạo shortcut**. Nếu vẫn muốn cửa sổ console (host supervisor hoặc tail log live) thì chạy lại với `-ShowConsole` — lúc đó mới có `Rig Unlimited.lnk` trỏ `rig-console.cmd`.
 
-Kiểm tra:
+Kiểm tra không có cửa sổ nào:
 
 ```powershell
-schtasks /Query /TN rig-unlimited /V /FO LIST
+Get-Process node,cmd,conhost,wscript -ErrorAction SilentlyContinue |
+  Where-Object { $_.MainWindowHandle -ne 0 } | Select ProcessName,Id,MainWindowTitle
+# rỗng = không có cửa sổ nào của rig
 curl http://127.0.0.1:8083/rig/health
-Get-CimInstance Win32_Process -Filter "Name='opencode2api.exe'" | ForEach-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User }
 ```
 
-Lưu ý đã kiểm chứng trên box thật: `warp-cli` **chạy được dưới SYSTEM** (`status`, `registration show`, `registration delete` + `new` đều OK), nên task SYSTEM vẫn xoay được IP; egress thật đã đổi `2a09:bac5:d452:e6::17:38e` → `2a09:bac5:d455:263c::3cf:63`. Supervisor có guard: nếu 8083 đã có instance sống thì instance thứ hai tự thoát (`another supervisor already serving ... — exiting`), nên cửa sổ ở Startup và task SYSTEM không tranh nhau.
+Lưu ý đã kiểm chứng trên box thật: `warp-cli` **chạy được dưới SYSTEM** (`status`, `registration show`, `registration delete` + `new` đều OK), nên task SYSTEM vẫn xoay được IP; egress thật đã đổi `2a09:bac5:d452:e6::17:38e` → `2a09:bac5:d455:263c::3cf:63`. Supervisor có guard: nếu 8083 đã có instance sống thì instance thứ hai tự thoát (`another supervisor already serving ... — exiting`), nên không có chuyện hai con tranh cổng.
 
 ## Linux
 
