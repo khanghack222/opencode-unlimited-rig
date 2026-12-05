@@ -28,14 +28,16 @@ foreach ($f in @("rig-guard.cjs", "rig-db-compact.cjs")) {
 }
 $guard = Join-Path $Rig "rig-guard.cjs"
 $compact = Join-Path $Rig "rig-db-compact.cjs"
-if (Test-Path $guard) {
-  & schtasks.exe /Create /TN "rig-guard" /TR ('"' + $Node + '" "' + $guard + '"') /SC MINUTE /MO 10 /RU SYSTEM /RL HIGHEST /F 2>&1 | Out-Null
-  Say "task rig-guard registered"
+function Register-RigTask($name, $scriptPath, $minutes) {
+  $action = New-ScheduledTaskAction -Execute $Node -Argument ('"' + $scriptPath + '"') -WorkingDirectory (Split-Path $scriptPath)
+  $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $minutes)
+  $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+  $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -Hidden -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+  Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+  Say "task $name registered (every $minutes min, SYSTEM, hidden)"
 }
-if (Test-Path $compact) {
-  & schtasks.exe /Create /TN "rig-db-compact" /TR ('"' + $Node + '" "' + $compact + '"') /SC MINUTE /MO 30 /RU SYSTEM /RL HIGHEST /F 2>&1 | Out-Null
-  Say "task rig-db-compact registered"
-}
+if (Test-Path $guard) { Register-RigTask "rig-guard" $guard 10 }
+if (Test-Path $compact) { Register-RigTask "rig-db-compact" $compact 30 }
 
 # 3. supervisor task: SYSTEM, hidden, at boot + at logon (no console window)
 if (Test-Path (Join-Path $Root "install-startup.ps1")) {
@@ -47,8 +49,12 @@ if (Test-Path (Join-Path $Root "install-startup.ps1")) {
 $self = Join-Path $Rig "rig-selfupdate.ps1"
 if (Test-Path (Join-Path $Root "rig-selfupdate.ps1")) {
   Copy-Item (Join-Path $Root "rig-selfupdate.ps1") $self -Force
-  & schtasks.exe /Create /TN "rig-selfupdate" /TR ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $self + '"') /SC MINUTE /MO 15 /RU SYSTEM /RL HIGHEST /F 2>&1 | Out-Null
-  Say "task rig-selfupdate registered"
+  $a = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ('-NoProfile -ExecutionPolicy Bypass -File "' + $self + '"') -WorkingDirectory $Rig
+  $t = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 15)
+  $p = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+  $st = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -Hidden -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+  Register-ScheduledTask -TaskName "rig-selfupdate" -Action $a -Trigger $t -Principal $p -Settings $st -Force | Out-Null
+  Say "task rig-selfupdate registered (every 15 min, SYSTEM, hidden)"
 }
 
 # 5. verify
