@@ -82,6 +82,28 @@ curl http://127.0.0.1:8083/rig/health
 
 Lưu ý đã kiểm chứng trên box thật: `warp-cli` **chạy được dưới SYSTEM** (`status`, `registration show`, `registration delete` + `new` đều OK), nên task SYSTEM vẫn xoay được IP; egress thật đã đổi `2a09:bac5:d452:e6::17:38e` → `2a09:bac5:d455:263c::3cf:63`. Supervisor có guard: nếu 8083 đã có instance sống thì instance thứ hai tự thoát (`another supervisor already serving ... — exiting`), nên không có chuyện hai con tranh cổng.
 
+## Chống ngắt quãng (proxy đơ / tự ngắt)
+
+Supervisor tự chữa ở bốn tầng, không cần bấm gì:
+
+| Triệu chứng | Cơ chế | Ngưỡng |
+|---|---|---|
+| Upstream không trả header (treo lơ lửng) | `HEAD_TIMEOUT_MS` hủy request, restart engine, retry đúng request đó | 90s |
+| SSE đứng giữa dòng | đồng hồ im lặng `STALL_TIMEOUT_MS` đóng cả hai đầu, client tự retry | 120s |
+| Engine chết / `/v1/models` không trả lời | watchdog 8s: respawn engine, dọn socket cũ, xóa slot stream treo | 8s |
+| WARP mất egress | probe `cdn-cgi/trace` mỗi 30s: lần 1 `warp connect`, lần 2 rotate registration (IP mới) | 30s |
+| Engine chết giữa lúc có stream | restart hoãn lại (`pendingRestart`), chỉ chạy khi stream đóng — không cắt ngang | — |
+| Task bị kill | Task Scheduler `RestartCount 999`, cửa sổ ẩn | 1 phút |
+
+Đếm và chẩn đoán sống ở `/rig/health`: `activeStreams`, `pendingRestart`, `stats.engineRestarts`, `stats.retries`, `stats.quotaHits`, `stats.warpRotations`, `stats.stalls`, `stats.lastError`.
+
+```
+{"ok":true,"engine":true,"warpEgress":"2a09:bac5:...","activeStreams":0,"pendingRestart":false,
+ "stats":{"requests":13,"retries":5,"quotaHits":0,"engineRestarts":1,"warpRotations":0,"stalls":0,"lastError":""}}
+```
+
+Đã fault-inject thật trên box: `taskkill /F /IM opencode2api.exe` giữa lúc đang stream → stream đứt đúng một lần, supervisor respawn engine trong ~3s, request kế tiếp trả `200 OK`; 12/12 request hỗn hợp stream/không-stream sau đó đều 200.
+
 ## Linux
 
 ```bash

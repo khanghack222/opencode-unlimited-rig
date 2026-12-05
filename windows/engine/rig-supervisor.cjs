@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // rig-supervisor.cjs — keeps an opencode2api engine alive and mints a fresh free-tier
-// identity + WARP exit whenever the upstream answers 429/402.
+// identity + WARP exit whenever the upstream answers 429/402. Self-healing against hangs.
 //
 //   node rig-supervisor.cjs            run the supervisor (default)
 //   node rig-supervisor.cjs --rotate   rotate the WARP registration once and exit
@@ -8,6 +8,13 @@
 //
 // Topology:  client -> 127.0.0.1:8083 (this file) -> 127.0.0.1:8082 (opencode2api) -> upstream
 //            opencode2api egress goes through 127.0.0.1:40001 (Cloudflare WARP proxy mode)
+//
+// Hang guards
+//   * HEAD_TIMEOUT_MS   : no upstream response headers   -> abort, recover, retry
+//   * STALL_TIMEOUT_MS  : SSE with no bytes for this long -> destroy (client retries)
+//   * WATCHDOG_MS       : /v1/models probe loop; dead engine is respawned when no stream runs
+//   * WARP_CHECK_MS     : egress probe; two misses -> warp connect, then registration rotate
+//   * engine restart while streams are active is deferred, never mid-stream
 
 const { spawn, execFile } = require("node:child_process");
 const fs = require("node:fs");
@@ -25,9 +32,34 @@ const BIND_HOST = "127.0.0.1";
 const WARP_EXE = "C:\\Program Files\\Cloudflare\\Cloudflare WARP\\warp-cli.exe";
 const WARP_PROXY_PORT = "40001";
 const LOG_FILE = path.join(HERE, "rig-supervisor.log");
-const MAX_ATTEMPTS = 4;          // per client request, after each rotation
+
+const MAX_ATTEMPTS = 4;           // per client request, after each rotation
 const ROTATE_COOLDOWN_MS = 12000; // never rotate twice inside this window
+const HEAD_TIMEOUT_MS = 90000;    // upstream must send headers within this
+const STALL_TIMEOUT_MS = 120000;  // SSE silence window
+const WATCHDOG_MS = 8000;
+const WARP_CHECK_MS = 30000;
+const WARP_FAILS_BEFORE_ROTATE = 2;
 const BODY_CAP = 32 * 1024 * 1024;
+
+const stats = { started: Date.now(), requests: 0, retries: 0, quotaHits: 0, engineRestarts: 0, warpRotations: 0, stalls: 0, lastError: "" };
+// every live SSE is registered here; the counter is the map size, nothing else
+const streams = new Map();
+let streamSeq = 0;
+const STREAM_MAX_MS = 120000;
+Object.defineProperty(globalThis, "activeStreams", { get: () => streams.size });
+function activeStreamsReset() { streams.clear(); }
+let pendingRestart = false;
+function purgeStaleStreams() {
+  const now = Date.now();
+  for (const [id, s] of streams) {
+    if (now - s.at < STREAM_MAX_MS) continue;
+    log(`stream ${id} exceeded ${STREAM_MAX_MS}ms, killing`);
+    try { s.up.destroy(); } catch {}
+    try { s.res.destroy(); } catch {}
+    streams.delete(id);
+  }
+}
 
 // ---- logging -------------------------------------------------------------
 let logStream = null;
@@ -38,6 +70,10 @@ function log(...args) {
     logStream.write(line + "\n");
   } catch {}
   if (!process.env.RIG_QUIET) process.stdout.write(line + "\n");
+}
+function fail(where, e) {
+  stats.lastError = `${where}: ${e && e.message ? e.message : e}`;
+  log("ERROR", stats.lastError);
 }
 
 // ---- child process helpers ----------------------------------------------
@@ -51,8 +87,7 @@ function run(cmd, args, timeout = 45000) {
 const warp = (...args) => run(WARP_EXE, ["--accept-tos", ...args]);
 
 // ---- WARP ---------------------------------------------------------------
-async function warpEgressIp() {
-  // CONNECT through the local WARP HTTP proxy, then TLS, then read cf trace.
+function warpEgressIp() {
   return new Promise((resolve) => {
     const req = http.request({ host: "127.0.0.1", port: Number(WARP_PROXY_PORT), method: "CONNECT", path: "www.cloudflare.com:443", timeout: 15000 });
     req.on("connect", (res, socket) => {
@@ -62,10 +97,7 @@ async function warpEgressIp() {
       });
       let buf = "";
       t.on("data", (d) => (buf += d.toString()));
-      t.on("end", () => {
-        const m = buf.match(/^ip=(\S+)/m);
-        resolve(m ? m[1] : "");
-      });
+      t.on("end", () => { const m = buf.match(/^ip=(\S+)/m); resolve(m ? m[1] : ""); });
       t.on("error", () => resolve(""));
       setTimeout(() => { t.destroy(); resolve(""); }, 15000).unref?.();
     });
@@ -110,6 +142,7 @@ async function rotateWarp() {
       if (after) break;
     }
     lastRotate = Date.now();
+    stats.warpRotations++;
     log(`rotate: egress ${before || "?"} -> ${after || "?"}`);
     return after;
   })().finally(() => { rotating = null; });
@@ -128,11 +161,7 @@ function killStrayEngines() {
 }
 
 function spawnEngine() {
-  child = spawn(ENGINE_EXE, ["-config", ENGINE_CFG], {
-    cwd: HERE,
-    windowsHide: true,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  child = spawn(ENGINE_EXE, ["-config", ENGINE_CFG], { cwd: HERE, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   childStartedAt = Date.now();
   const pipe = (chunk) => {
     const text = chunk.toString().trimEnd();
@@ -140,10 +169,7 @@ function spawnEngine() {
   };
   child.stdout.on("data", pipe);
   child.stderr.on("data", pipe);
-  child.on("exit", (code, sig) => {
-    log(`engine exited code=${code} sig=${sig}`);
-    child = null;
-  });
+  child.on("exit", (code, sig) => { log(`engine exited code=${code} sig=${sig}`); child = null; });
   log(`engine spawned pid=${child.pid}`);
 }
 
@@ -170,24 +196,29 @@ async function waitModels(ms = 30000) {
 
 async function restartEngine(reason) {
   if (restarting) return restarting;
+  if (activeStreams > 0) { pendingRestart = true; log("engine restart deferred, active streams =", activeStreams); return false; }
   restarting = (async () => {
     log("engine restart:", reason);
-    if (child) {
-      try { child.kill("SIGKILL"); } catch {}
-      child = null;
-    }
+    stats.engineRestarts++;
+    if (child) { try { child.kill("SIGKILL"); } catch {} child = null; }
+    // every socket the old engine held is gone; do not let them hold the counter
+    if (streams.size) log(`engine restart: dropping ${streams.size} stream slots`);
+    for (const [id, st] of streams) { try { st.up.destroy(); } catch {} try { st.res.destroy(); } catch {} streams.delete(id); }
+    streams.clear();
+    activeStreamsReset();
     await killStrayEngines();
     await new Promise((r) => setTimeout(r, 500));
     spawnEngine();
     const ok = await waitModels(30000);
     log("engine ready:", ok);
     if (!ok) throw new Error("engine did not come up on /v1/models");
+    return true;
   })().finally(() => { restarting = null; });
-  return restarting;
+  try { return await restarting; } catch (e) { fail("restartEngine", e); return false; }
 }
 
 // ---- quota detection ----------------------------------------------------
-const QUOTA_RE = /usage limit|free tier|free usage|insufficient|quota|402|upstream_error/i;
+const QUOTA_RE = /usage limit|free tier|free usage|insufficient|quota|upstream_error/i;
 
 function looksLikeQuota(status, body) {
   if (status === 429 || status === 402) return true;
@@ -210,43 +241,78 @@ function readBody(req) {
   });
 }
 
-function forward(body, headers, res, onStreamStart) {
+function forward(body, headers, res) {
   return new Promise((resolve) => {
     const h = { ...headers };
     delete h.host;
     delete h["content-length"];
     if (body.length) h["content-length"] = String(body.length);
+
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+
     const up = http.request(
       { host: "127.0.0.1", port: ENGINE_PORT, path: res.rigPath, method: res.rigMethod, headers: h },
       (upstream) => {
+        clearTimeout(headTimer);
         const status = upstream.statusCode || 502;
         const ctype = String(upstream.headers["content-type"] || "");
         const streaming = ctype.includes("text/event-stream");
         if (looksLikeQuota(status, null) || (streaming && status >= 400)) {
           const chunks = [];
           upstream.on("data", (c) => chunks.push(c));
-          upstream.on("end", () => resolve({ quota: true, status, headers: upstream.headers, body: Buffer.concat(chunks) }));
-          upstream.on("error", () => resolve({ quota: true, status, headers: {}, body: Buffer.alloc(0) }));
+          upstream.on("end", () => done({ quota: true, status, headers: upstream.headers, body: Buffer.concat(chunks) }));
+          upstream.on("error", () => done({ quota: true, status, headers: {}, body: Buffer.alloc(0) }));
           return;
         }
         if (streaming) {
-          onStreamStart();
-          res.writeHead(status, upstream.headers);
+          const sid = ++streamSeq;
+          streams.set(sid, { at: Date.now(), up: upstream, res });
+          if (!res.headersSent) res.writeHead(status, upstream.headers);
+          let stall;
+          const armStall = () => {
+            clearTimeout(stall);
+            stall = setTimeout(() => {
+              stats.stalls++;
+              log("stream stalled, destroying");
+              try { upstream.destroy(); } catch {}
+              try { res.destroy(); } catch {}
+            }, STALL_TIMEOUT_MS);
+          };
+          armStall();
+          upstream.on("data", armStall);
           upstream.pipe(res);
-          upstream.on("end", () => resolve({ quota: false, streamed: true }));
-          upstream.on("error", () => { try { res.destroy(); } catch {} resolve({ quota: false, streamed: true }); });
+          const finish = () => {
+            clearTimeout(stall);
+            streams.delete(sid);
+            if (pendingRestart && streams.size === 0) { pendingRestart = false; restartEngine("deferred restart (all streams closed)"); }
+            done({ streamed: true });
+          };
+          upstream.on("end", finish);
+          upstream.on("close", finish);
+          res.on("close", finish);
+          res.on("finish", finish);
+          upstream.on("error", () => { clearTimeout(stall); try { res.destroy(); } catch {} finish(); });
           return;
         }
         const chunks = [];
         upstream.on("data", (c) => chunks.push(c));
         upstream.on("end", () => {
           const buf = Buffer.concat(chunks);
-          resolve({ quota: looksLikeQuota(status, buf), status, headers: upstream.headers, body: buf });
+          done({ quota: looksLikeQuota(status, buf), status, headers: upstream.headers, body: buf });
         });
-        upstream.on("error", () => resolve({ quota: false, status: 502, headers: {}, body: Buffer.from("upstream error") }));
+        upstream.on("error", (e) => done({ retry: true, status: 502, reason: "upstream error " + e.message }));
       },
     );
-    up.on("error", (e) => resolve({ quota: false, status: 502, headers: {}, body: Buffer.from("upstream connect error: " + e.message) }));
+
+    // no headers within HEAD_TIMEOUT_MS -> the engine (or the upstream leg) is hung
+    const headTimer = setTimeout(() => {
+      log("upstream head timeout, aborting");
+      try { up.destroy(new Error("head timeout")); } catch {}
+      done({ retry: true, status: 504, reason: "head timeout" });
+    }, HEAD_TIMEOUT_MS);
+
+    up.on("error", (e) => { clearTimeout(headTimer); done({ retry: true, status: 502, reason: "connect error " + e.message }); });
     up.end(body.length ? body : undefined);
   });
 }
@@ -254,13 +320,20 @@ function forward(body, headers, res, onStreamStart) {
 async function handle(req, res) {
   const started = Date.now();
   const url = new URL(req.url, "http://127.0.0.1");
+
   if (url.pathname === "/rig/health") {
     const models = await probeModels();
     const ip = await warpEgressIp();
-    const payload = JSON.stringify({ ok: models, engine: models, warpEgress: ip, pid: process.pid, uptime: Math.round(process.uptime()) });
+    const payload = JSON.stringify({
+      ok: models, engine: models, warpEgress: ip, pid: process.pid,
+      uptime: Math.round(process.uptime()), activeStreams, pendingRestart,
+      stats: { ...stats, uptimeMs: Date.now() - stats.started },
+    });
     res.writeHead(200, { "content-type": "application/json" });
     return res.end(payload);
   }
+
+  stats.requests++;
   let body;
   try { body = await readBody(req); } catch (e) { res.writeHead(413); return res.end(String(e.message)); }
 
@@ -268,53 +341,99 @@ async function handle(req, res) {
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     res.rigPath = req.url;
     res.rigMethod = req.method;
-    const r = await forward(body, req.headers, res, () => { streamStarted = true; });
+    const r = await forward(body, req.headers, res);
     if (r.streamed) { log(`${req.method} ${url.pathname} 200 streamed attempt=${attempt} ${Date.now() - started}ms`); return; }
-    if (!r.quota) {
+    if (r.quota) stats.quotaHits++;
+    if (!r.quota && !r.retry) {
       const status = r.status || 200;
-      res.writeHead(status, r.headers);
+      if (!res.headersSent) res.writeHead(status, r.headers);
       res.end(r.body);
       log(`${req.method} ${url.pathname} ${status} attempt=${attempt} ${Date.now() - started}ms`);
       return;
     }
-    log(`${req.method} ${url.pathname} quota hit status=${r.status} attempt=${attempt}`);
+    if (r.retry) { stats.retries++; fail("forward", r.reason); if (streamStarted) return; }
+    log(`${req.method} ${url.pathname} ${r.quota ? "quota" : "retry"} status=${r.status} attempt=${attempt}`);
     try {
-      await rotateWarp();
-      await restartEngine("quota hit");
-    } catch (e) {
-      log("recovery failed:", e.message);
-    }
+      if (r.quota) { await rotateWarp(); }
+      await restartEngine(r.quota ? "quota hit" : "upstream hang");
+    } catch (e) { fail("recovery", e); }
   }
   if (!streamStarted) {
     res.writeHead(429, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: { message: "rig-supervisor: quota still blocked after rotations", type: "upstream_error" } }));
+    res.end(JSON.stringify({ error: { message: "rig-supervisor: still blocked after recovery attempts", type: "upstream_error" } }));
   }
 }
 
 // ---- boot ---------------------------------------------------------------
+function supervisorAlive() {
+  return new Promise((resolve) => {
+    const req = http.request({ host: BIND_HOST, port: BIND_PORT, path: "/rig/health", method: "GET", timeout: 3000 }, (r) => {
+      let buf = "";
+      r.on("data", (c) => (buf += c));
+      r.on("end", () => resolve(r.statusCode === 200 && buf.includes('"ok":true')));
+    });
+    req.on("timeout", () => { req.destroy(); resolve(false); });
+    req.on("error", () => resolve(false));
+    req.end();
+  });
+}
+
 async function boot() {
   log("rig-supervisor boot", process.version);
+  if (await supervisorAlive()) { log(`another supervisor already serving ${BIND_HOST}:${BIND_PORT} — exiting`); process.exit(0); }
   await killStrayEngines();
-  try { await ensureWarpProxy(); } catch (e) { log("warp setup error:", e.message); }
+  try { await ensureWarpProxy(); } catch (e) { fail("warp setup", e); }
   spawnEngine();
   if (!(await waitModels(30000))) log("engine did not report /v1/models in 30s; watchdog will retry");
 
   const server = http.createServer((req, res) => {
     handle(req, res).catch((e) => {
-      log("handler error:", e.stack || e.message);
+      fail("handler", e);
+      if (res.headersSent) { try { res.destroy(); } catch {} return; }
       try { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: String(e.message) } })); } catch {}
     });
   });
   server.keepAliveTimeout = 120000;
   server.requestTimeout = 0;
+  server.headersTimeout = 150000;
+  server.on("error", (e) => {
+    if (e && e.code === "EADDRINUSE") { log(`port ${BIND_PORT} busy — exiting`); if (child) { try { child.kill("SIGKILL"); } catch {} } process.exit(0); }
+    fail("server", e);
+  });
   server.listen(BIND_PORT, BIND_HOST, () => log(`listening on http://${BIND_HOST}:${BIND_PORT}`));
 
+  // engine watchdog
+  let deadFor = 0;
   setInterval(async () => {
     if (restarting) return;
     if (!child) { await restartEngine("watchdog: engine gone"); return; }
     if (Date.now() - childStartedAt < 20000) return;
-    if (!(await probeModels())) await restartEngine("watchdog: /v1/models dead");
-  }, 8000);
+    purgeStaleStreams();
+    const ok = await probeModels();
+    if (ok) { deadFor = 0; }
+    else {
+      deadFor += WATCHDOG_MS;
+      // a dead engine cannot serve the sockets we think are streaming: drop them
+      if (deadFor >= WATCHDOG_MS * 2 && streams.size > 0) {
+        log(`watchdog: clearing ${streams.size} stale stream slots`);
+        for (const [id, st] of streams) { try { st.up.destroy(); } catch {} try { st.res.destroy(); } catch {} streams.delete(id); }
+      }
+      await restartEngine("watchdog: /v1/models dead");
+      return;
+    }
+    if (pendingRestart) { pendingRestart = false; await restartEngine("deferred restart"); }
+  }, WATCHDOG_MS);
+
+  // warp watchdog
+  let warpFails = 0;
+  setInterval(async () => {
+    const ip = await warpEgressIp();
+    if (ip) { warpFails = 0; return; }
+    warpFails++;
+    log(`warp egress unreachable (${warpFails})`);
+    if (warpFails === 1) { await warp("connect"); return; }
+    if (warpFails >= WARP_FAILS_BEFORE_ROTATE) { warpFails = 0; await rotateWarp(); }
+  }, WARP_CHECK_MS);
 }
 
 const arg = process.argv[2];
@@ -328,5 +447,7 @@ if (arg === "--rotate") {
     process.exit(0);
   })();
 } else {
+  process.on("uncaughtException", (e) => fail("uncaught", e));
+  process.on("unhandledRejection", (e) => fail("unhandled", e));
   boot();
 }
