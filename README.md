@@ -1,0 +1,104 @@
+# opencode-unlimited-rig
+
+Bộ dựng "opencode unlimited" — chạy opencode với model free của opencode.ai, tự đổi danh tính + đổi IP egress khi hết quota free-tier, không dừng giữa request.
+
+Hai nhánh, cùng một kiến trúc:
+
+```
+opencode  ──►  127.0.0.1:8083  (supervisor / quota-proxy)
+                     │                │ 429 / 402 / "free usage limit"
+                     │                ├─► xoay WARP registration  (IP egress mới)
+                     │                └─► restart engine          (anonymous identity mới)
+                     ▼
+              127.0.0.1:8082  (opencode2api engine, channel=anonymous)
+                     │
+                     ▼
+       https://opencode.ai/inference   qua proxy WARP 127.0.0.1:40001
+```
+
+- **Windows** (`windows/`): engine + supervisor viết bằng Node, WARP client có sẵn → proxy mode, Task Scheduler chạy khi logon.
+- **Linux** (`linux/`): engine systemd user unit + `quota_proxy.py` (Python, quay `warp-cli` + restart unit qua `systemctl --user`).
+
+Quota free-tier của opencode.ai gắn với **anonymous identity** (mint lúc engine khởi động) **và** IP egress. Vì vậy một lần chạm trần phải xoay cả hai: registration mới cho IP mới, engine restart cho identity mới. Supervisor làm đúng thứ tự đó rồi **retry lại đúng request** vừa fail — client không thấy lỗi.
+
+## Windows — cài một lệnh
+
+```powershell
+# trên máy đích, trong thư mục chứa repo này
+cd windows
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+`install.ps1` làm toàn bộ:
+
+1. Copy `engine/config.json`, `engine/rig-supervisor.cjs` vào `%USERPROFILE%\opencode2api\rig`.
+2. `fetch-engine.ps1`: tải `opencode2api.exe` (release `v1.5.2`, windows_amd64) nếu chưa có.
+3. WARP → `mode proxy`, `proxy port 40001`, `connect`.
+4. Backup `opencode.json`, trỏ provider `opencode` về `http://127.0.0.1:8083/v1` key `rig-free`, thêm model `deepseek-v4.1-flash-free`, gắn `instructions` = `RIG.md`, bật `compaction.auto`.
+5. Đăng ký scheduled task `rig-unlimited` (AtLogOn, RunLevel Highest, tự restart) và chạy ngay.
+6. Health check + một completion test thật.
+
+Yêu cầu: Node LTS, Cloudflare WARP client (đã cài, đã connect một lần), quyền Administrator, `node` trong PATH.
+
+## Windows — điều khiển
+
+```powershell
+# trạng thái engine + IP egress hiện tại
+curl http://127.0.0.1:8083/rig/health
+
+# xoay IP thủ công (mint registration mới)
+node "$env:USERPROFILE\opencode2api\rig\rig-supervisor.cjs" --rotate
+node "$env:USERPROFILE\opencode2api\rig\rig-supervisor.cjs" --status
+
+# log
+Get-Content "$env:USERPROFILE\opencode2api\rig\rig-supervisor.log" -Tail 30 -Wait
+
+# restart toàn bộ
+schtasks /end /TN rig-unlimited
+schtasks /run /TN rig-unlimited
+```
+
+## Linux
+
+```bash
+# engine (không WARP nội bộ, egress qua proxy 127.0.0.1:40001)
+mkdir -p ~/opencode2api/rig
+# tải release linux_amd64, giữ config.json kiểu windows/engine/config.json
+systemctl --user enable --now opencode2api-rig
+
+# proxy xoay quota
+python3 linux/quota_proxy.py            # listen 127.0.0.1:8083
+systemctl --user enable --now quota-proxy
+```
+
+`linux/quota_proxy.py` gọi `warp-cli registration new` + `systemctl --user restart opencode2api-rig`, chờ `/v1/models` trả 200 rồi retry. Đổi tên unit ở hằng số đầu file nếu khác.
+
+## Điểm cần biết
+
+| Giá trị | Ở đâu | Ghi chú |
+|---|---|---|
+| `8082` | engine listen | chỉ localhost, key `rig-free` |
+| `8083` | supervisor listen | thứ opencode trỏ vào |
+| `40001` | WARP proxy port | engine dùng làm egress duy nhất |
+| `max_anonymous_exits` | engine config | số exit engine tự xoay trước khi bỏ |
+| `free_tier_block_seconds` | engine config | cooldown khi engine tự đánh dấu block |
+| `MAX_ATTEMPTS` | supervisor | số lần retry sau mỗi lần rotate |
+| `ROTATE_COOLDOWN_MS` | supervisor | chặn rotate dồn khi nhiều request cùng fail |
+
+`config.json` để `warp.enabled=false` và trỏ `proxies` vào WARP proxy — trên Windows WARP đã lo phần IP, engine chỉ cần đi qua nó. Trên Linux cũng vậy khi dùng `warp-cli mode proxy`.
+
+Streaming được giữ nguyên: chỉ response lỗi (429/402) mới bị buffer để kiểm tra; SSE đi thẳng về client.
+
+## Gỡ
+
+```powershell
+schtasks /delete /TN rig-unlimited /F
+Get-Process opencode2api,node -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "*opencode2api*" } | Stop-Process -Force
+# khôi phục opencode.json
+Get-ChildItem "$env:USERPROFILE\.config\opencode\opencode.json.pre-rig.*" | Sort-Object LastWriteTime | Select-Object -Last 1 | ForEach-Object { Copy-Item $_.FullName "$env:USERPROFILE\.config\opencode\opencode.json" -Force }
+```
+
+## Ghi công
+
+- Engine: [jasonxu114514/opencode2api](https://github.com/jasonxu114514/opencode2api) (bản release, không kèm trong repo).
+- Supervisor, config, install script: MIT, xem `LICENSE`.

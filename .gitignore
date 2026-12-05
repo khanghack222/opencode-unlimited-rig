@@ -1,0 +1,5 @@
+*.exe
+*.zip
+*.log
+node_modules/
+rig-supervisor.log
