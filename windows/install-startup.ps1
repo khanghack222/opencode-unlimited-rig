@@ -1,11 +1,11 @@
 param([switch]$ShowConsole)
-# install-startup.ps1 — start the rig with Windows, silently.
+# install-startup.ps1 - start the rig with Windows, silently.
 #
 #   * scheduled task `rig-unlimited` : principal SYSTEM, triggers AtStartup + AtLogOn,
 #     Hidden, restart on failure -> runs before anyone logs in, no console window.
 #   * `rig-start-hidden.vbs`         : double-click launcher, wscript hides the console.
 #   * `-ShowConsole` switch          : opt-in, puts back the visible console shortcut
-#     in the Startup folder (off by default — the node window annoys).
+#     in the Startup folder (off by default - the node window annoys).
 #
 # Run after install.ps1. Idempotent.
 

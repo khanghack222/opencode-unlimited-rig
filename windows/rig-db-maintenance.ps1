@@ -1,5 +1,5 @@
 param([switch]$Force)
-# rig-db-maintenance.ps1 — checkpoint + vacuum the opencode session DB.
+# rig-db-maintenance.ps1 - checkpoint + vacuum the opencode session DB.
 # Run with the TUI CLOSED. Never while a session is streaming.
 $ErrorActionPreference = "Stop"
 $Db   = Join-Path $env:USERPROFILE ".local\share\opencode\opencode.db"

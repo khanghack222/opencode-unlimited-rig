@@ -3,7 +3,7 @@ param(
   [string]$RepoDir = (Join-Path $env:USERPROFILE "rig-src"),
   [string]$SourceRoot                # optional: install from a local folder instead of $RepoDir
 )
-# install-all.ps1 — one-shot, idempotent deployment of the whole rig on Windows.
+# install-all.ps1 - one-shot, idempotent deployment of the whole rig on Windows.
 #   install-all.ps1                 full install
 #   install-all.ps1 -Update         same, silent, used by rig-selfupdate
 #   install-all.ps1 -SourceRoot X   install from an unpacked copy of the repo

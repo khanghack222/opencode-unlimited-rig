@@ -1,4 +1,4 @@
-# fetch-engine.ps1 — pull the opencode2api windows binary into the rig folder.
+# fetch-engine.ps1 - pull the opencode2api windows binary into the rig folder.
 # Third-party release, kept out of git so the repo stays small.
 $ErrorActionPreference = "Stop"
 $Rig = Join-Path $env:USERPROFILE "opencode2api\rig"

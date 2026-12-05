@@ -3,7 +3,7 @@ param(
   [string]$Remote  = "origin",
   [string]$Branch  = "master"
 )
-# rig-selfupdate.ps1 — pull the rig repo and re-install when HEAD moves.
+# rig-selfupdate.ps1 - pull the rig repo and re-install when HEAD moves.
 #   powershell -File rig-selfupdate.ps1            normal run (what the task does)
 #   powershell -File rig-selfupdate.ps1 -Force     reinstall even without a new commit
 #
@@ -24,7 +24,7 @@ function Say($m) {
   Write-Host $line
 }
 
-if (-not (Test-Path $TokenF)) { Say "no token at $TokenF — cannot self-update"; exit 0 }
+if (-not (Test-Path $TokenF)) { Say "no token at $TokenF - cannot self-update"; exit 0 }
 if (-not (Test-Path (Join-Path $RepoDir ".git"))) {
   Say "cloning into $RepoDir"
   $tok = (Get-Content $TokenF -Raw).Trim()

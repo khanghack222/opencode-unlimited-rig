@@ -1,4 +1,4 @@
-# install.ps1 — deploy the unlimited opencode stack on this Windows box.
+# install.ps1 - deploy the unlimited opencode stack on this Windows box.
 # Writes: %USERPROFILE%\opencode2api\rig\{opencode2api.exe,config.json,rig-supervisor.cjs}
 # Starts it, points opencode at it, registers a logon task.
 $ErrorActionPreference = "Stop"
