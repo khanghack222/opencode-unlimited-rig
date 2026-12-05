@@ -148,6 +148,36 @@ Lượt sau (snapshot đã đánh dấu, chỉ còn checkpoint): `sweep done in 
 
 Ngoài hạ tầng, agent còn bị ràng bằng luật trong `RIG.md`: đọc file theo khúc ≤ 200 dòng, grep trước đọc sau, không dán output > 150 dòng, mỗi tool call sửa ≤ 120 dòng, lệnh shell luôn có timeout — đúng những thứ từng làm "preparing edit" treo.
 
+## Cài tự động sau khi push (zero-downtime)
+
+Một nguồn duy nhất là repo. Box tự kéo về và tự cài.
+
+**Trên box (Windows)**
+
+| Task | Nhịp | Việc |
+|---|---|---|
+| `rig-selfupdate` | 15 phút | `git fetch` -> nếu HEAD đổi thì `reset --hard` -> chạy `windows/install-all.ps1 -Update` |
+| `rig-guard` | 10 phút | áp bản cập nhật đang chờ khi rig rảnh |
+
+Token đọc repo: `%USERPROFILE%\.rig-deploy\token`; log: `.rig-deploy\selfupdate.log`; trạng thái: `.rig-deploy\state.json`; bản chờ: `.rig-deploy\pending.json`.
+
+**Trên máy dev (Linux)** — vừa push vừa kích hoạt ngay, khỏi chờ 15 phút:
+
+```bash
+./deploy/push-update.sh -m "fix whatever"     # commit + push + trigger on all boxes
+BOXES="XUAN@192.168.1.4" ./deploy/push-update.sh
+```
+
+**Không gián đoạn phiên đang chạy**
+
+`install-all.ps1` đọc `/rig/health` **trước khi chạm vào bất kỳ thứ gì**:
+
+- `activeStreams = 0` -> deploy + restart supervisor ngay (mất ~2-3s, không ai đang dùng).
+- `activeStreams > 0` -> chỉ ghi file xuống đĩa và đăng ký lại task (`install.ps1 -SkipRestart`, `install-startup.ps1 -SkipRestart`), ghi `pending.json`, **không** chạm tiến trình đang chạy.
+- `rig-guard` lượt sau thấy `pending.json` + `activeStreams = 0` -> restart supervisor, xoá marker, log `deferred update applied`.
+
+Đã kiểm chứng trên box: bật một stream dài, chạy `rig-selfupdate` giữa lúc stream — kết quả `staged: rig-guard will apply the restart when idle`, stream vẫn nhận đủ **31.115 bytes** (`stream OK`), `pending.json` có mặt; stream xong, `rig-guard` áp bản cập nhật, `deferred update applied, supervisor healthy again`.
+
 ## Linux
 
 ```bash
