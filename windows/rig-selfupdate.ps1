@@ -1,7 +1,8 @@
 param(
   [string]$RepoDir = (Join-Path $env:USERPROFILE "rig-src"),
-  [string]$Remote  = "origin",
-  [string]$Branch  = "master"
+  [string]$RemoteName = "origin",
+  [string]$Branch  = "master",
+  [switch]$Force
 )
 # rig-selfupdate.ps1 - pull the rig repo and re-install when HEAD moves.
 #   powershell -File rig-selfupdate.ps1            normal run (what the task does)
@@ -15,7 +16,7 @@ $TokenF = Join-Path $Dep "token"
 $Log    = Join-Path $Dep "selfupdate.log"
 $State  = Join-Path $Dep "state.json"
 $Node   = (Get-Command node).Source
-$Force  = $args -contains "-Force"
+
 
 New-Item -ItemType Directory -Force -Path $Dep | Out-Null
 function Say($m) {
@@ -33,14 +34,14 @@ if (-not (Test-Path (Join-Path $RepoDir ".git"))) {
 
 $before = (& git -C $RepoDir rev-parse HEAD 2>$null)
 Say "current HEAD: $before"
-& git -C $RepoDir fetch --quiet $Remote $Branch 2>&1 | ForEach-Object { Say "  fetch: $_" }
-$remote = (& git -C $RepoDir rev-parse "$Remote/$Branch" 2>$null)
-Say "remote HEAD:  $remote"
+& git -C $RepoDir fetch --quiet $RemoteName $Branch 2>&1 | ForEach-Object { Say "  fetch: $_" }
+$remoteHead = (& git -C $RepoDir rev-parse "$RemoteName/$Branch" 2>$null)
+Say "remote HEAD:  $remoteHead"
 
-if (-not $Force -and $before -eq $remote) { Say "up to date"; exit 0 }
+if (-not $Force -and $before -eq $remoteHead) { Say "up to date"; exit 0 }
 if (-not $Force) {
   Say "update found -> resetting working tree"
-  & git -C $RepoDir reset --hard --quiet "$Remote/$Branch" 2>&1 | ForEach-Object { Say "  reset: $_" }
+  & git -C $RepoDir reset --hard --quiet ("$RemoteName/$Branch") 2>&1 | ForEach-Object { Say "  reset: $_" }
   & git -C $RepoDir clean -fdq 2>&1 | ForEach-Object { Say "  clean: $_" }
 }
 
@@ -50,6 +51,6 @@ Say "running installer"
 $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $installer -Update -RepoDir $RepoDir 2>&1
 $out | ForEach-Object { Say ("  " + $_) }
 
-@{ head = $remote; installed_at = (Get-Date).ToUniversalTime().ToString("o"); ok = $true } |
+@{ head = $remoteHead; installed_at = (Get-Date).ToUniversalTime().ToString("o"); ok = $true } |
   ConvertTo-Json | Set-Content -Path $State -Encoding UTF8
-Say "done, head=$remote"
+Say "done, head=$remoteHead"

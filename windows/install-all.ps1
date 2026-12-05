@@ -57,5 +57,6 @@ for ($i = 0; $i -lt 30; $i++) {
   Start-Sleep -Seconds 1
   try { $health = Invoke-RestMethod "http://127.0.0.1:8083/rig/health" -TimeoutSec 3; if ($health.ok) { break } } catch {}
 }
-Say ("health: " + (($health | ConvertTo-Json -Compress) ?? "(down)"))
+$hjson = if ($health) { $health | ConvertTo-Json -Compress } else { "(down)" }
+Say ("health: " + $hjson)
 Say "done"
